@@ -1,6 +1,6 @@
 const ocrPanel = document.querySelector('[data-role="image-import"]');
 const ocrElement = (role) => ocrPanel.querySelector(`[data-role="${role}"]`);
-const ocrState = { file: null, files: [], url: "", rows: [], busy: false, run: 0, cancel: null };
+const ocrState = { file: null, files: [], url: "", rows: [], history: [], busy: false, run: 0, cancel: null };
 let ocrEnginePromise = null;
 
 ocrElement("image-file").addEventListener("change", (event) => {
@@ -10,6 +10,8 @@ ocrElement("image-file").addEventListener("change", (event) => {
   ocrState.file = null;
   ocrState.files = [];
   ocrState.rows = [];
+  ocrState.history = [];
+  ocrUpdateUndo();
   ocrElement("ocr-image-list").replaceChildren();
   ocrElement("ocr-original").removeAttribute("src");
   ocrElement("ocr-original").hidden = true;
@@ -70,14 +72,35 @@ ocrElement("ocr-cancel").addEventListener("click", () => {
 ocrElement("ocr-confirm").addEventListener("change", ocrUpdateApply);
 ocrElement("ocr-add-row").addEventListener("click", () => {
   if (ocrState.rows.length >= 200) return;
+  ocrRememberStructure({ type: "remove-row", index: ocrState.rows.length });
   ocrState.rows.push(Array.from({ length: ocrState.rows[0].length }, () => ({ text: "", confidence: 100 })));
   ocrRenderTable();
 });
 ocrElement("ocr-add-column").addEventListener("click", () => {
   if (ocrState.rows[0].length >= 24) return;
+  ocrRememberStructure({ type: "remove-column", index: ocrState.rows[0].length });
   ocrState.rows.forEach((row) => row.push({ text: "", confidence: 100 }));
   ocrRenderTable();
 });
+function ocrUpdateUndo() {
+  ocrElement("ocr-undo").disabled = ocrState.busy || ocrState.history.length === 0;
+}
+
+function ocrRememberStructure(action) {
+  ocrState.history.push(action);
+  if (ocrState.history.length > 50) ocrState.history.shift();
+}
+
+ocrElement("ocr-undo").addEventListener("click", () => {
+  if (ocrState.busy || !ocrState.history.length) return;
+  const action = ocrState.history.pop();
+  if (action.type === "restore-row") ocrState.rows.splice(action.index, 0, action.row);
+  else if (action.type === "restore-column") ocrState.rows.forEach((row, index) => row.splice(action.index, 0, action.cells[index]));
+  else if (action.type === "remove-row") ocrState.rows.splice(action.index, 1);
+  else if (action.type === "remove-column") ocrState.rows.forEach((row) => row.splice(action.index, 1));
+  ocrRenderTable();
+});
+
 ocrElement("ocr-apply").addEventListener("click", async () => {
   if (!ocrElement("ocr-confirm").checked || ocrState.busy) return;
   const rows = ocrState.rows.map((row) => row.map((cell) => cell.text.trim())).filter((row) => row.some(Boolean));
@@ -120,6 +143,7 @@ function ocrSetStatus(message, error = false) {
 
 function ocrSetBusy(busy) {
   ocrState.busy = busy;
+  ocrUpdateUndo();
   ocrElement("image-file").disabled = busy;
   ocrElement("ocr-table-only").disabled = busy;
   ocrElement("ocr-image-list").querySelectorAll("button").forEach((button) => { button.disabled = busy; });
@@ -133,6 +157,7 @@ function ocrSetBusy(busy) {
   ocrElement("ocr-add-row").disabled = busy || ocrState.rows.length >= 200;
   ocrElement("ocr-add-column").disabled = busy || ocrState.rows[0]?.length >= 24;
   ocrUpdateApply();
+  ocrUpdateUndo();
 }
 
 function ocrUpdateApply() {
@@ -232,6 +257,7 @@ async function ocrRecognize() {
       bitmap = null;
     }
     ocrState.rows = combined;
+    ocrState.history = [];
     ocrElement("ocr-progress").value = 100;
     ocrRenderTable();
     ocrElement("ocr-editor").hidden = false;
@@ -499,7 +525,12 @@ function ocrRenderTable() {
     remove.textContent = `${columnLabel(index)} ×`;
     remove.setAttribute("aria-label", `${columnLabel(index)}열 삭제`);
     remove.disabled = ocrState.rows[0].length === 1;
-    remove.addEventListener("click", () => { if (ocrState.rows[0].length <= 1) return; ocrState.rows.forEach((row) => row.splice(index, 1)); ocrRenderTable(); });
+    remove.addEventListener("click", () => {
+      if (ocrState.busy || ocrState.rows[0].length <= 1) return;
+      ocrRememberStructure({ type: "restore-column", index, cells: ocrState.rows.map((row) => row[index]) });
+      ocrState.rows.forEach((row) => row.splice(index, 1));
+      ocrRenderTable();
+    });
     cell.appendChild(remove);
     header.appendChild(cell);
   });
@@ -513,7 +544,12 @@ function ocrRenderTable() {
     remove.textContent = `${rowIndex + 1} ×`;
     remove.setAttribute("aria-label", `${rowIndex + 1}행 삭제`);
     remove.disabled = ocrState.rows.length === 1;
-    remove.addEventListener("click", () => { if (ocrState.rows.length <= 1) return; ocrState.rows.splice(rowIndex, 1); ocrRenderTable(); });
+    remove.addEventListener("click", () => {
+      if (ocrState.busy || ocrState.rows.length <= 1) return;
+      ocrRememberStructure({ type: "restore-row", index: rowIndex, row: ocrState.rows[rowIndex] });
+      ocrState.rows.splice(rowIndex, 1);
+      ocrRenderTable();
+    });
     heading.appendChild(remove);
     tr.appendChild(heading);
     row.forEach((cell, columnIndex) => {
@@ -541,4 +577,5 @@ function ocrRenderTable() {
   });
   ocrElement("ocr-add-row").disabled = ocrState.busy || ocrState.rows.length >= 200;
   ocrElement("ocr-add-column").disabled = ocrState.busy || ocrState.rows[0].length >= 24;
+  ocrUpdateUndo();
 }
