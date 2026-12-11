@@ -428,6 +428,14 @@ function ocrMoneyCorrection(text) {
   return value.replace(/\./g, ",");
 }
 
+function ocrReviewReason(cell) {
+  if (cell.reviewed) return "";
+  if (cell.confidence < 75) return "인식 신뢰도가 낮습니다. 원본 이미지와 대조해주세요.";
+  const tokens = String(cell.text).match(/[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*/g) ?? [];
+  const modelCode = tokens.some((token) => token.length >= 6 && /[A-Za-z]/.test(token) && /\d/.test(token) && /[0O1Il5S8B]/.test(token));
+  return modelCode ? "영문·숫자가 섞인 모델코드입니다. OCR 점수가 높아도 8/B, 0/O, 5/S 등을 혼동할 수 있으니 원본과 대조해주세요." : "";
+}
+
 function ocrRenderTable() {
   const table = ocrElement("ocr-table");
   table.innerHTML = "";
@@ -467,12 +475,16 @@ function ocrRenderTable() {
       cell.text = ocrMoneyCorrection(cell.text) ?? cell.text;
       input.value = cell.text;
       input.setAttribute("aria-label", `${columnLabel(columnIndex)}${rowIndex + 1}`);
-      input.classList.toggle("ocr-uncertain", cell.confidence < 75);
+      const reason = ocrReviewReason(cell);
+      input.classList.toggle("ocr-uncertain", Boolean(reason));
+      input.title = reason;
       input.addEventListener("input", () => {
         cell.text = ocrMoneyCorrection(input.value) ?? input.value;
         input.value = cell.text;
         cell.confidence = 100;
+        cell.reviewed = true;
         input.classList.remove("ocr-uncertain");
+        input.removeAttribute("title");
         ocrElement("ocr-confirm").checked = false;
         ocrUpdateApply();
       });
