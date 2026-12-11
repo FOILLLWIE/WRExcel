@@ -54,6 +54,13 @@ function ocrShowOriginal(index) {
   [...ocrElement("ocr-image-list").children].forEach((button, position) => button.setAttribute("aria-pressed", String(position === index)));
 }
 
+ocrElement("ocr-table-only").addEventListener("change", () => {
+  ocrElement("ocr-confirm").checked = false;
+  ocrElement("ocr-editor").hidden = true;
+  ocrUpdateApply();
+  if (ocrState.file) ocrSetStatus("인식 범위를 변경했습니다. 글자 인식을 다시 실행해주세요.");
+});
+
 ocrElement("ocr-start").addEventListener("click", ocrRecognize);
 ocrElement("ocr-cancel").addEventListener("click", () => {
   const error = new Error("인식을 취소했습니다.");
@@ -114,6 +121,7 @@ function ocrSetStatus(message, error = false) {
 function ocrSetBusy(busy) {
   ocrState.busy = busy;
   ocrElement("image-file").disabled = busy;
+  ocrElement("ocr-table-only").disabled = busy;
   ocrElement("ocr-image-list").querySelectorAll("button").forEach((button) => { button.disabled = busy; });
   ocrElement("ocr-start").disabled = busy || !ocrState.file;
   ocrElement("ocr-start").textContent = busy ? "처리 중…" : "글자 인식";
@@ -154,6 +162,7 @@ async function ocrRecognize() {
   ocrElement("ocr-progress").value = 0;
   ocrSetStatus("인식기 준비 중… 최초 실행은 모델 다운로드로 시간이 걸릴 수 있습니다.");
   const files = ocrState.files.length ? [...ocrState.files] : [ocrState.file];
+  const tableOnly = ocrElement("ocr-table-only").checked;
   let imageIndex = 0;
   let worker;
   let bitmap;
@@ -181,6 +190,8 @@ async function ocrRecognize() {
     await Promise.race([worker.setParameters({ tessedit_pageseg_mode: "11", preserve_interword_spaces: "1", user_defined_dpi: "150" }), canceled]);
     let combined = [];
     let removedHeaders = 0;
+    let removedOutside = 0;
+    let undetectedTables = 0;
     for (imageIndex = 0; imageIndex < files.length; imageIndex += 1) {
       window.clearTimeout(timer);
       timer = window.setTimeout(() => ocrState.cancel?.(new Error(`${imageIndex + 1}번째 이미지 인식 시간이 초과되었습니다. 표 영역만 잘라서 다시 시도해주세요.`)), 180000);
@@ -203,8 +214,14 @@ async function ocrRecognize() {
       const vertical = ocrFindGridLines(canvas, true);
       const horizontal = ocrFindGridLines(canvas, false);
       const { data } = await Promise.race([worker.recognize(canvas, {}, { tsv: true }), canceled]);
-      const words = ocrParseTsv(data.tsv || "");
+      let words = ocrParseTsv(data.tsv || "");
       if (!words.length) throw new Error(`${files[imageIndex].name}: 읽을 수 있는 글자가 없습니다. 선명한 표 캡처로 다시 시도해주세요.`);
+      if (tableOnly) {
+        const filtered = ocrFilterTableWords(canvas, words, vertical, horizontal);
+        removedOutside += words.length - filtered.words.length;
+        if (!filtered.detected) undetectedTables += 1;
+        words = filtered.words;
+      }
       let rows = ocrWordsToTable(words, canvas.width, vertical, horizontal);
       await ocrRefineGridRows(worker, canvas, words, rows, vertical, horizontal, canceled);
       rows = ocrNormalizeImageTable(rows, words, canvas.width, vertical);
@@ -218,7 +235,7 @@ async function ocrRecognize() {
     ocrElement("ocr-progress").value = 100;
     ocrRenderTable();
     ocrElement("ocr-editor").hidden = false;
-    ocrSetStatus(`${files.length}장 · ${ocrState.rows.length}행 · ${ocrState.rows[0].length}열을 인식했습니다.${removedHeaders ? ` 반복 헤더 ${removedHeaders}행을 제외했습니다.` : ""} 이미지 목록에서 각 원본과 비교한 뒤 확인해주세요.`);
+    ocrSetStatus(`${files.length}장 · ${ocrState.rows.length}행 · ${ocrState.rows[0].length}열을 인식했습니다.${removedHeaders ? ` 반복 헤더 ${removedHeaders}행을 제외했습니다.` : ""}${removedOutside ? " 표 밖 참고 내용을 제외했습니다." : ""}${undetectedTables ? " 표 선이 불분명한 이미지는 내용 누락을 막기 위해 전체를 읽었습니다." : ""} 이미지 목록에서 각 원본과 비교한 뒤 확인해주세요.`);
   } catch (error) {
     ocrSetStatus(error instanceof Error && /[가-힣]/.test(error.message) ? error.message : "글자 인식에 실패했습니다. 인터넷 연결을 확인한 뒤 다시 시도해주세요.", error?.name !== "AbortError");
   } finally {
@@ -375,6 +392,37 @@ function ocrFindGridLines(canvas, vertical) {
     }
   }
   return lines;
+}
+
+function ocrFilterTableWords(canvas, words, vertical, horizontal) {
+  if (vertical.length < 3 || horizontal.length < 2) return { words, detected: false };
+  const { width, height } = canvas;
+  const pixels = canvas.getContext("2d").getImageData(0, 0, width, height).data;
+  const accepted = new Set();
+  for (let band = 0; band <= horizontal.length; band += 1) {
+    const top = Math.ceil(horizontal[band - 1] ?? 0) + 3;
+    const bottom = Math.floor(horizontal[band] ?? height) - 3;
+    if (bottom - top < 8) continue;
+    const edges = vertical.filter((x) => {
+      let dark = 0;
+      let samples = 0;
+      for (let y = top; y < bottom; y += 3) {
+        samples += 1;
+        for (let offset = -2; offset <= 2; offset += 1) {
+          const column = Math.round(x) + offset;
+          if (column < 0 || column >= width) continue;
+          const index = (y * width + column) * 4;
+          if (Math.max(pixels[index], pixels[index + 1], pixels[index + 2]) < 180) { dark += 1; break; }
+        }
+      }
+      return dark / samples > 0.6;
+    });
+    if (edges.length >= Math.max(3, Math.ceil(vertical.length * 0.45))) accepted.add(band);
+  }
+  // No reliable table boundary: keep the content and report the fallback rather than silently dropping it.
+  if (!accepted.size) return { words, detected: false };
+  const filtered = words.filter((word) => accepted.has(horizontal.filter((y) => y < word.y + word.height / 2).length));
+  return filtered.length ? { words: filtered, detected: true } : { words, detected: false };
 }
 
 function ocrWordsToTable(words, width, vertical = [], horizontal = []) {
