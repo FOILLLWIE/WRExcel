@@ -192,7 +192,7 @@ async function ocrRecognize() {
       });
       bitmap = await Promise.race([pendingBitmap, canceled]);
       if (bitmap.width * bitmap.height > 20000000) throw new Error("이미지가 너무 큽니다. 표 영역만 잘라서 올려주세요.");
-      const scale = Math.min(bitmap.width < 1600 ? 2 : 1, 3200 / Math.max(bitmap.width, bitmap.height));
+      const scale = Math.min(bitmap.width < 1600 ? 3 : 1, 3200 / Math.max(bitmap.width, bitmap.height));
       const canvas = document.createElement("canvas");
       canvas.width = Math.round(bitmap.width * scale);
       canvas.height = Math.round(bitmap.height * scale);
@@ -200,10 +200,14 @@ async function ocrRecognize() {
       context.fillStyle = "white";
       context.fillRect(0, 0, canvas.width, canvas.height);
       context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      const vertical = ocrFindGridLines(canvas, true);
+      const horizontal = ocrFindGridLines(canvas, false);
       const { data } = await Promise.race([worker.recognize(canvas, {}, { tsv: true }), canceled]);
       const words = ocrParseTsv(data.tsv || "");
       if (!words.length) throw new Error(`${files[imageIndex].name}: 읽을 수 있는 글자가 없습니다. 선명한 표 캡처로 다시 시도해주세요.`);
-      const rows = ocrWordsToTable(words, canvas.width, ocrFindGridLines(canvas, true), ocrFindGridLines(canvas, false));
+      let rows = ocrWordsToTable(words, canvas.width, vertical, horizontal);
+      await ocrRefineGridRows(worker, canvas, words, rows, vertical, horizontal, canceled);
+      rows = ocrNormalizeImageTable(rows, words, canvas.width, vertical);
       const merged = ocrMergeImageTable(combined, rows, files[imageIndex].name);
       combined = merged.rows;
       removedHeaders += merged.removedHeaders;
@@ -226,9 +230,95 @@ async function ocrRecognize() {
   }
 }
 
+async function ocrRefineGridRows(worker, canvas, words, rows, vertical, horizontal, canceled) {
+  // Refine only compact captures; large tables must not trigger thousands of extra OCR calls.
+  if (rows.length > 8 || rows[0].length < 4 || vertical.length < 4 || horizontal.length < 2) return;
+  const left = Math.min(...words.map((word) => word.x));
+  const right = Math.max(...words.map((word) => word.x + word.width));
+  const dividers = vertical.filter((x) => x > left && x < right);
+  if (dividers.length + 1 !== rows[0].length) return;
+  const edges = [vertical.find((x) => x <= left) ?? 0, ...dividers, vertical.find((x) => x >= right) ?? canvas.width];
+  await Promise.race([worker.setParameters({ tessedit_pageseg_mode: "7" }), canceled]);
+  for (const row of rows) {
+    const first = row[0].text.replace(/\s/g, "");
+    if (!first || ocrHeaderSignature(row) || /^(?:모델명|델명|제품명|상품명|product|model|name)$/i.test(first)
+      || row.filter((cell) => /\d/.test(cell.text)).length < 2) continue;
+    const band = row[0].rowBand;
+    const top = horizontal[band - 1] ?? 0;
+    const bottom = horizontal[band] ?? canvas.height;
+    for (let column = 0; column < row.length; column += 1) {
+      const x = Math.ceil(edges[column]) + 3;
+      const y = Math.ceil(top) + 3;
+      const width = Math.floor(edges[column + 1]) - x - 3;
+      const height = Math.floor(bottom) - y - 3;
+      if (width < 4 || height < 4) continue;
+      const cellCanvas = document.createElement("canvas");
+      cellCanvas.width = width + 16;
+      cellCanvas.height = height + 16;
+      const context = cellCanvas.getContext("2d");
+      context.fillStyle = "white";
+      context.fillRect(0, 0, cellCanvas.width, cellCanvas.height);
+      context.drawImage(canvas, x, y, width, height, 8, 8, width, height);
+      const heading = rows.slice(0, rows.indexOf(row)).map((header) => header[column].text).join(" ").replace(/\s/g, "");
+      const numeric = !/수기|입력/.test(heading) && /srp|등재|금액|가격|최.*가|쿠폰|할인|적용|original|final|price|amount|cost/i.test(heading);
+      if (!numeric || /상품코드|상품번호|사이트/.test(heading) || column === 0) continue;
+      await Promise.race([worker.setParameters({ tessedit_char_whitelist: "0123456789,.-" }), canceled]);
+      let { data } = await Promise.race([worker.recognize(cellCanvas), canceled]);
+      if (!String(data.text ?? "").trim()) {
+        const pixels = context.getImageData(0, 0, cellCanvas.width, cellCanvas.height);
+        for (let index = 0; index < pixels.data.length; index += 4) {
+          const value = pixels.data[index] * 0.2126 + pixels.data[index + 1] * 0.7152 + pixels.data[index + 2] * 0.0722 < 155 ? 0 : 255;
+          pixels.data[index] = pixels.data[index + 1] = pixels.data[index + 2] = value;
+        }
+        context.putImageData(pixels, 0, 0);
+        ({ data } = await Promise.race([worker.recognize(cellCanvas), canceled]));
+      }
+      const text = String(data.text ?? "").trim();
+      if (text) {
+        const amount = Number(text.replace(/[,\s.]/g, ""));
+        row[column].text = /^[+-]?\d[\d,.\s]*$/.test(text) && Number.isFinite(amount) ? currencyFormatter.format(amount) : text;
+        row[column].confidence = data.confidence ?? 0;
+      }
+    }
+  }
+  await Promise.race([worker.setParameters({ tessedit_pageseg_mode: "11", tessedit_char_whitelist: "" }), canceled]);
+}
+
+function ocrNormalizeImageTable(rows, words, width, vertical) {
+  if (vertical.length < 4) return rows;
+  const headerIndex = rows.findIndex((row) => ocrHeaderSignature(row));
+  if (headerIndex < 0) return rows;
+  const dataStart = rows.findIndex((row, index) => index > headerIndex && row[0].text.trim()
+    && row.filter((cell) => /^[+-]?[\d,.\s]+(?:원)?$/.test(cell.text.trim())).length >= 2);
+  if (dataStart < 0) return rows;
+  const header = rows[headerIndex].map((_, column) => ({
+    text: rows.slice(headerIndex, dataStart).map((row) => row[column].text.trim()).filter(Boolean).join(" "),
+    confidence: Math.min(...rows.slice(headerIndex, dataStart).map((row) => row[column].confidence)),
+  }));
+  const normalized = [header, ...rows.slice(dataStart)];
+  const left = Math.min(...words.map((word) => word.x));
+  const right = Math.max(...words.map((word) => word.x + word.width));
+  normalized.gridLayout = vertical.filter((x) => x > left && x < right).map((x) => x / width);
+  return normalized;
+}
+
+function ocrSameGridLayout(first, next) {
+  if (!first.gridLayout || !next.gridLayout || first.gridLayout.length !== next.gridLayout.length) return false;
+  if (!first.gridLayout.every((x, index) => Math.abs(x - next.gridLayout[index]) < 0.015)) return false;
+  const key = (text) => {
+    const value = text.replace(/\s/g, "").toLowerCase();
+    if (/^(모델명|제품명|상품명|product|productname|model|name)$/.test(value)) return "product";
+    if (/^(기존가|기존금액|original|originalprice)$/.test(value)) return "original";
+    if (/^(최종가|최종금액|final|finalprice)$/.test(value)) return "final";
+    if (/^(srp|price|amount|reward|coupon)$/.test(value)) return value;
+    return null;
+  };
+  return first[0].every((cell, index) => !key(cell.text) || !key(next[0][index].text) || key(cell.text) === key(next[0][index].text));
+}
+
 function ocrHeaderSignature(row) {
   const cells = row.map((cell) => cell.text.trim().replace(/\s+/g, "").toLowerCase());
-  const header = /^(제품명|상품명|모델명|기존가|기존금액|최종가|최종금액|판매가|소비자가|정상가|금액|가격|할인율|할인률|적립금액|쿠폰|product|productname|model|name|original|originalprice|final|finalprice|price|amount|reward|coupon)$/;
+  const header = /^(srp|사이트|상품코드|상품번호|제품명|상품명|모델명|기존가|기존금액|최종가|최종금액|판매가|소비자가|정상가|금액|가격|할인율|할인률|적립금액|쿠폰|product|productname|model|name|original|originalprice|final|finalprice|price|amount|reward|coupon)$/;
   return cells.some((cell) => header.test(cell))
     && cells.filter(Boolean).length >= 2
     && !cells.some((cell) => /^[+-]?[\d,.]+(?:원|%)?$/.test(cell)) ? cells.join("\t") : null;
@@ -242,11 +332,13 @@ function ocrMergeImageTable(combined, incoming, fileName) {
   }
   const firstHeader = combined.length ? ocrHeaderSignature(combined[0]) : null;
   const nextHeader = ocrHeaderSignature(incoming[0]);
-  if (firstHeader && nextHeader && firstHeader !== nextHeader) {
+  const sameLayout = ocrSameGridLayout(combined, incoming);
+  if (firstHeader && nextHeader && firstHeader !== nextHeader && !sameLayout) {
     throw new Error(`${fileName}: 헤더 내용이나 열 순서가 앞 이미지와 다릅니다. 원본을 확인한 뒤 같은 구성의 표끼리 선택해주세요.`);
   }
-  const removedHeaders = firstHeader && firstHeader === nextHeader ? 1 : 0;
+  const removedHeaders = firstHeader && nextHeader && (firstHeader === nextHeader || sameLayout) ? 1 : 0;
   const rows = combined.concat(incoming.slice(removedHeaders));
+  if (combined.gridLayout || incoming.gridLayout) rows.gridLayout = combined.gridLayout ?? incoming.gridLayout;
   if (rows.length > 200) throw new Error("합친 표는 최대 200행·24열까지 지원합니다. 이미지를 나누어 선택해주세요.");
   return { rows, removedHeaders };
 }
@@ -273,8 +365,7 @@ function ocrFindGridLines(canvas, vertical) {
     if (position < length) for (let offset = 0; offset < cross; offset += 2) {
       const index = (vertical ? offset * width + position : position * width + offset) * 4;
       const max = Math.max(pixels[index], pixels[index + 1], pixels[index + 2]);
-      const min = Math.min(pixels[index], pixels[index + 1], pixels[index + 2]);
-      if (max < 235 && max - min < 40) dark += 1;
+      if (max < 180) dark += 1;
     }
     const isLine = dark / Math.ceil(cross / 2) > 0.55;
     if (isLine && start < 0) start = position;
@@ -320,6 +411,7 @@ function ocrWordsToTable(words, width, vertical = [], horizontal = []) {
   }
   return lines.map((line) => {
     const cells = Array.from({ length: dividers.length + 1 }, () => ({ text: "", confidence: 100 }));
+    cells[0].rowBand = line.band;
     line.words.sort((a, b) => a.x - b.x).forEach((word) => {
       const column = dividers.filter((divider) => divider < word.x + word.width / 2).length;
       const cell = cells[column];
