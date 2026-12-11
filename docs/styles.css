@@ -2421,3 +2421,9 @@ th {
   white-space: nowrap;
 }
 [data-dialog-type="csv-amount-export"] .primary-button:disabled { opacity: 0.45; cursor: default; }
+
+.ocr-image-list { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+.ocr-image-list:empty { display: none; }
+.ocr-image-list button { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ocr-image-list button[aria-pressed="true"] { color: #fff; background: var(--accent); }
+.ocr-image-list button:disabled { opacity: 0.55; cursor: default; }

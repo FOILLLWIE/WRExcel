@@ -1,28 +1,58 @@
 const ocrPanel = document.querySelector('[data-role="image-import"]');
 const ocrElement = (role) => ocrPanel.querySelector(`[data-role="${role}"]`);
-const ocrState = { file: null, url: "", rows: [], busy: false, run: 0, cancel: null };
+const ocrState = { file: null, files: [], url: "", rows: [], busy: false, run: 0, cancel: null };
 let ocrEnginePromise = null;
 
 ocrElement("image-file").addEventListener("change", (event) => {
-  const file = event.target.files?.[0];
+  const files = Array.from(event.target.files ?? []);
   if (ocrState.url) URL.revokeObjectURL(ocrState.url);
+  ocrState.url = "";
   ocrState.file = null;
+  ocrState.files = [];
   ocrState.rows = [];
+  ocrElement("ocr-image-list").replaceChildren();
+  ocrElement("ocr-original").removeAttribute("src");
   ocrElement("ocr-original").hidden = true;
   ocrElement("ocr-editor").hidden = true;
+  ocrElement("ocr-confirm").checked = false;
   ocrElement("ocr-start").disabled = true;
+  ocrUpdateApply();
   ocrSetStatus("");
-  if (!file) return;
-  if (!/image\/(png|jpeg|webp)$/.test(file.type) || file.size > 20 * 1024 * 1024) {
-    ocrSetStatus("20MB 이하의 PNG·JPG·WebP 이미지를 선택해주세요.", true);
+  if (!files.length) return;
+  if (files.length > 10 || files.reduce((sum, file) => sum + file.size, 0) > 100 * 1024 * 1024) {
+    ocrSetStatus("한 번에 최대 10장, 총 100MB까지 선택할 수 있습니다.", true);
     return;
   }
-  ocrState.file = file;
+  const invalid = files.find((file) => !/image\/(png|jpeg|webp)$/.test(file.type) || file.size > 20 * 1024 * 1024);
+  if (invalid) {
+    ocrSetStatus(`${invalid.name}: 20MB 이하의 PNG·JPG·WebP 이미지를 선택해주세요.`, true);
+    return;
+  }
+  ocrState.files = files;
+  ocrState.file = files[0];
+  files.forEach((file, index) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "ghost-button";
+    button.textContent = `${index + 1}. ${file.name}`;
+    button.addEventListener("click", () => ocrShowOriginal(index));
+    ocrElement("ocr-image-list").appendChild(button);
+  });
+  ocrShowOriginal(0);
+  ocrElement("ocr-start").disabled = false;
+  if (files.length > 1) ocrSetStatus(`${files.length}장을 목록 순서대로 인식해 하나의 표로 합칩니다.`);
+});
+
+function ocrShowOriginal(index) {
+  const file = ocrState.files[index];
+  if (!file) return;
+  if (ocrState.url) URL.revokeObjectURL(ocrState.url);
   ocrState.url = URL.createObjectURL(file);
   ocrElement("ocr-original").src = ocrState.url;
+  ocrElement("ocr-original").alt = `${index + 1}. ${file.name} 원본`;
   ocrElement("ocr-original").hidden = false;
-  ocrElement("ocr-start").disabled = false;
-});
+  [...ocrElement("ocr-image-list").children].forEach((button, position) => button.setAttribute("aria-pressed", String(position === index)));
+}
 
 ocrElement("ocr-start").addEventListener("click", ocrRecognize);
 ocrElement("ocr-cancel").addEventListener("click", () => {
@@ -57,9 +87,11 @@ ocrElement("ocr-apply").addEventListener("click", async () => {
     workbook.modified = new Date(0);
     workbook.addWorksheet("이미지 인식").addRows(rows);
     const buffer = await workbook.xlsx.writeBuffer();
-    const file = new File([buffer], `${ocrState.file.name.replace(/\.[^.]+$/, "")}_이미지인식.xlsx`, {
+    const files = ocrState.files.length ? ocrState.files : [ocrState.file];
+    const suffix = files.length > 1 ? `_외${files.length - 1}장` : "";
+    const file = new File([buffer], `${ocrState.file.name.replace(/\.[^.]+$/, "")}${suffix}_이미지인식.xlsx`, {
       type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-      lastModified: ocrState.file.lastModified,
+      lastModified: Math.max(...files.map((file) => file.lastModified)),
     });
     autoLoadColorFilters.checked = false;
     if (await loadWorkbookFile(file, { sourceLabel: "이미지 인식 표" })) {
@@ -82,6 +114,7 @@ function ocrSetStatus(message, error = false) {
 function ocrSetBusy(busy) {
   ocrState.busy = busy;
   ocrElement("image-file").disabled = busy;
+  ocrElement("ocr-image-list").querySelectorAll("button").forEach((button) => { button.disabled = busy; });
   ocrElement("ocr-start").disabled = busy || !ocrState.file;
   ocrElement("ocr-start").textContent = busy ? "처리 중…" : "글자 인식";
   ocrElement("ocr-cancel").hidden = !busy;
@@ -120,22 +153,15 @@ async function ocrRecognize() {
   ocrElement("ocr-confirm").checked = false;
   ocrElement("ocr-progress").value = 0;
   ocrSetStatus("인식기 준비 중… 최초 실행은 모델 다운로드로 시간이 걸릴 수 있습니다.");
+  const files = ocrState.files.length ? [...ocrState.files] : [ocrState.file];
+  let imageIndex = 0;
   let worker;
   let bitmap;
+  let stopped = false;
   const canceled = new Promise((_, reject) => { ocrState.cancel = reject; });
-  canceled.catch(() => {});
-  const timer = window.setTimeout(() => ocrState.cancel?.(new Error("인식 시간이 초과되었습니다. 표 영역만 잘라서 다시 시도해주세요.")), 180000);
+  canceled.catch(() => { stopped = true; });
+  let timer = window.setTimeout(() => ocrState.cancel?.(new Error("인식 시간이 초과되었습니다. 표 영역만 잘라서 다시 시도해주세요.")), 180000);
   try {
-    bitmap = await createImageBitmap(ocrState.file);
-    if (bitmap.width * bitmap.height > 20000000) throw new Error("이미지가 너무 큽니다. 표 영역만 잘라서 올려주세요.");
-    const scale = Math.min(bitmap.width < 1600 ? 2 : 1, 3200 / Math.max(bitmap.width, bitmap.height));
-    const canvas = document.createElement("canvas");
-    canvas.width = Math.round(bitmap.width * scale);
-    canvas.height = Math.round(bitmap.height * scale);
-    const context = canvas.getContext("2d", { willReadFrequently: true });
-    context.fillStyle = "white";
-    context.fillRect(0, 0, canvas.width, canvas.height);
-    context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
     const engine = await Promise.race([ocrLoadEngine(), canceled]);
     const pendingWorker = engine.createWorker(["kor", "eng"], 1, {
       workerPath: new URL("./vendor/ocr/worker.min.js", document.baseURI).href,
@@ -143,24 +169,52 @@ async function ocrRecognize() {
       errorHandler: () => {},
       logger: ({ status, progress }) => {
         if (!ocrState.busy || ocrState.run !== run) return;
-        ocrElement("ocr-progress").value = Math.round((progress || 0) * 100);
+        ocrElement("ocr-progress").value = Math.round((imageIndex + (status === "recognizing text" ? progress || 0 : 0)) / files.length * 100);
         const stage = status === "recognizing text" ? "글자 인식 중" : status === "loading language traineddata" ? "한글·영문 모델 불러오는 중" : "인식기 준비 중";
-        ocrSetStatus(`${stage}… ${Math.round((progress || 0) * 100)}%`);
+        ocrSetStatus(`${imageIndex + 1}/${files.length} · ${files[imageIndex].name} · ${stage}… ${Math.round((progress || 0) * 100)}%`);
       },
     }).then((created) => {
-      if (!ocrState.busy || ocrState.run !== run) { created.terminate(); return created; }
+      if (stopped || !ocrState.busy || ocrState.run !== run) { created.terminate(); return created; }
       return created;
     });
     worker = await Promise.race([pendingWorker, canceled]);
-    await worker.setParameters({ tessedit_pageseg_mode: "11", preserve_interword_spaces: "1", user_defined_dpi: "150" });
-    const { data } = await Promise.race([worker.recognize(canvas, {}, { tsv: true }), canceled]);
-    const words = ocrParseTsv(data.tsv || "");
-    if (!words.length) throw new Error("읽을 수 있는 글자가 없습니다. 선명한 표 캡처로 다시 시도해주세요.");
-    ocrState.rows = ocrWordsToTable(words, canvas.width, ocrFindGridLines(canvas, true), ocrFindGridLines(canvas, false));
-    if (ocrState.rows.length > 200 || ocrState.rows[0].length > 24) throw new Error("한 번에 200행·24열까지 인식할 수 있습니다. 표를 나누어 올려주세요.");
+    await Promise.race([worker.setParameters({ tessedit_pageseg_mode: "11", preserve_interword_spaces: "1", user_defined_dpi: "150" }), canceled]);
+    let combined = [];
+    let removedHeaders = 0;
+    for (imageIndex = 0; imageIndex < files.length; imageIndex += 1) {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => ocrState.cancel?.(new Error(`${imageIndex + 1}번째 이미지 인식 시간이 초과되었습니다. 표 영역만 잘라서 다시 시도해주세요.`)), 180000);
+      ocrShowOriginal(imageIndex);
+      ocrSetStatus(`${imageIndex + 1}/${files.length} · ${files[imageIndex].name} 인식 중…`);
+      const pendingBitmap = createImageBitmap(files[imageIndex]).then((created) => {
+        if (stopped) created.close();
+        return created;
+      });
+      bitmap = await Promise.race([pendingBitmap, canceled]);
+      if (bitmap.width * bitmap.height > 20000000) throw new Error("이미지가 너무 큽니다. 표 영역만 잘라서 올려주세요.");
+      const scale = Math.min(bitmap.width < 1600 ? 2 : 1, 3200 / Math.max(bitmap.width, bitmap.height));
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.round(bitmap.width * scale);
+      canvas.height = Math.round(bitmap.height * scale);
+      const context = canvas.getContext("2d", { willReadFrequently: true });
+      context.fillStyle = "white";
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      const { data } = await Promise.race([worker.recognize(canvas, {}, { tsv: true }), canceled]);
+      const words = ocrParseTsv(data.tsv || "");
+      if (!words.length) throw new Error(`${files[imageIndex].name}: 읽을 수 있는 글자가 없습니다. 선명한 표 캡처로 다시 시도해주세요.`);
+      const rows = ocrWordsToTable(words, canvas.width, ocrFindGridLines(canvas, true), ocrFindGridLines(canvas, false));
+      const merged = ocrMergeImageTable(combined, rows, files[imageIndex].name);
+      combined = merged.rows;
+      removedHeaders += merged.removedHeaders;
+      bitmap.close();
+      bitmap = null;
+    }
+    ocrState.rows = combined;
+    ocrElement("ocr-progress").value = 100;
     ocrRenderTable();
     ocrElement("ocr-editor").hidden = false;
-    ocrSetStatus(`${ocrState.rows.length}행 · ${ocrState.rows[0].length}열을 인식했습니다. 원본과 비교한 뒤 확인해주세요.`);
+    ocrSetStatus(`${files.length}장 · ${ocrState.rows.length}행 · ${ocrState.rows[0].length}열을 인식했습니다.${removedHeaders ? ` 반복 헤더 ${removedHeaders}행을 제외했습니다.` : ""} 이미지 목록에서 각 원본과 비교한 뒤 확인해주세요.`);
   } catch (error) {
     ocrSetStatus(error instanceof Error && /[가-힣]/.test(error.message) ? error.message : "글자 인식에 실패했습니다. 인터넷 연결을 확인한 뒤 다시 시도해주세요.", error?.name !== "AbortError");
   } finally {
@@ -170,6 +224,31 @@ async function ocrRecognize() {
     bitmap?.close();
     ocrSetBusy(false);
   }
+}
+
+function ocrHeaderSignature(row) {
+  const cells = row.map((cell) => cell.text.trim().replace(/\s+/g, "").toLowerCase());
+  const header = /^(제품명|상품명|모델명|기존가|기존금액|최종가|최종금액|판매가|소비자가|정상가|금액|가격|할인율|할인률|적립금액|쿠폰|product|productname|model|name|original|originalprice|final|finalprice|price|amount|reward|coupon)$/;
+  return cells.some((cell) => header.test(cell))
+    && cells.filter(Boolean).length >= 2
+    && !cells.some((cell) => /^[+-]?[\d,.]+(?:원|%)?$/.test(cell)) ? cells.join("\t") : null;
+}
+
+function ocrMergeImageTable(combined, incoming, fileName) {
+  if (!incoming.length || !incoming[0].length) throw new Error(`${fileName}: 표를 인식하지 못했습니다.`);
+  const columns = combined[0]?.length ?? incoming[0].length;
+  if (columns > 24 || incoming.some((row) => row.length !== columns)) {
+    throw new Error(`${fileName}: 열 구성이 앞 이미지와 다릅니다. 같은 열 구성의 표만 선택해주세요. 기존 계산 내용은 유지됩니다.`);
+  }
+  const firstHeader = combined.length ? ocrHeaderSignature(combined[0]) : null;
+  const nextHeader = ocrHeaderSignature(incoming[0]);
+  if (firstHeader && nextHeader && firstHeader !== nextHeader) {
+    throw new Error(`${fileName}: 헤더 내용이나 열 순서가 앞 이미지와 다릅니다. 원본을 확인한 뒤 같은 구성의 표끼리 선택해주세요.`);
+  }
+  const removedHeaders = firstHeader && firstHeader === nextHeader ? 1 : 0;
+  const rows = combined.concat(incoming.slice(removedHeaders));
+  if (rows.length > 200) throw new Error("합친 표는 최대 200행·24열까지 지원합니다. 이미지를 나누어 선택해주세요.");
+  return { rows, removedHeaders };
 }
 
 function ocrParseTsv(tsv) {
